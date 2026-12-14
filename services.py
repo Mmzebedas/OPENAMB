@@ -200,7 +200,8 @@ def classify_error(message, http_status=None):
 
 def user_message(kind):
     """User-facing message (in the active interface language) for an error category."""
-    key = "err_" + {CERT: "cert", DNS: "dns", TIMEOUT: "timeout", PROXY: "proxy", AUTH: "auth", HTTP: "http"}.get(kind, "unknown")
+    names = {CERT: "cert", DNS: "dns", TIMEOUT: "timeout", PROXY: "proxy", AUTH: "auth", HTTP: "http"}
+    key = "err_" + names.get(kind, "unknown")
     return tr(key)
 
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Open AMB dialogs: catalog, search, help and connection diagnostics.
+"""Open AMB dialogs: catalogue with search, help and connection diagnostics.
 
 User-facing texts come from ``i18n.tr`` (English, Catalan, Spanish); code and comments are in English.
 """
@@ -13,14 +13,14 @@ from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QBrush, QColor, QGuiApplication
 from qgis.PyQt.QtNetwork import QSslSocket
 from qgis.PyQt.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTextBrowser, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout,
 )
 from qgis.core import Qgis, QgsApplication
 
 from . import catalog as cat
-from . import i18n, layer_loader, services
+from . import layer_loader, links, services, version_info
 from .i18n import tr
 from .compat import msg_success, msg_warning
 
@@ -36,6 +36,8 @@ def status_key(p):
 
 def tag_key(p):
     return "tag_experimental" if p.experimental else _TAG_KEY[p.status]
+
+
 _GREY = QBrush(QColor(130, 130, 130))
 
 
@@ -48,12 +50,15 @@ def _link(url, label):
 
 
 def _documents_html(p):
-    """Specification, legend and availability links in the active language."""
+    """Geoportal page, specification, legend and availability links in the active language."""
     rows = []
+    if p.geoportal_url:
+        rows.append("<li>%s</li>" % _link(p.geoportal_url, tr("d_geoportal")))
     for kind, key in (("specs", "d_specs"), ("legends", "d_legend")):
         url, fallback = p.document_url(kind)
         if url:
-            rows.append("<li>%s%s</li>" % (_link(url, tr(key)), " <small>%s</small>" % tr("d_only_ca") if fallback else ""))
+            note = " <small>%s</small>" % tr("d_only_ca") if fallback else ""
+            rows.append("<li>%s%s</li>" % (_link(url, tr(key)), note))
     if p.availability:
         rows.append("<li>%s</li>" % _link(p.availability, tr("d_availability")))
     if not rows:
@@ -64,8 +69,10 @@ def _documents_html(p):
 def describe_product(p):
     """HTML with the status and details of a product."""
     h = ["<h3>%s</h3>" % escape(p.name),
-         "<p><b>%s:</b> %s<br><b>%s:</b> %s</p>" % (tr("d_category"), escape(p.category.name),
-                                                     tr("d_status"), tr(status_key(p)))]
+         "<p><b>%s:</b> %s<br><b>%s:</b> %s</p>" % (
+             tr("d_category"), escape(p.category.name), tr("d_status"), tr(status_key(p)))]
+    if p.description:
+        h.append("<h4>%s</h4>%s" % (tr("d_description"), p.description))     # already cleaned (descriptions.py)
     if p.attribution:
         h.append("<p><b>%s:</b> %s</p>" % (tr("d_attribution"), escape(p.attribution)))
     if p.verified:
@@ -73,12 +80,16 @@ def describe_product(p):
         for s_ in p.sources:
             target = s_.get("capabilities_url") or s_.get("url")
             note = "<br><i>%s</i>" % escape(tr(s_["note_key"])) if s_.get("note_key") else ""
-            h.append("<li>%s<br><small>%s</small>%s</li>" % (escape(layer_loader.source_label(s_)), escape(target), note))
+            label = escape(layer_loader.source_label(s_))
+            h.append("<li>%s<br><small>%s</small>%s</li>" % (label, escape(target), note))
         h.append("</ul>")
     else:
         listed = (p.listed or {}).get("service_url")
         if listed:
-            key = "d_internal" if p.note_key == "internal_service" else ("d_experimental" if p.experimental else "d_listed")
+            if p.note_key == "internal_service":
+                key = "d_internal"
+            else:
+                key = "d_experimental" if p.experimental else "d_listed"
             h.append("<p>%s</p>" % tr(key, url=escape(listed)))
         if p.candidate:
             h.append("<p>%s</p>" % tr("d_candidate_ide", service=escape(p.candidate["service"])))
@@ -124,20 +135,40 @@ def load_and_report(iface, product, parent):
 # Catalog
 # --------------------------------------------------------------------------
 
-class CatalogDialog(QDialog):
+class CatalogSearchDialog(QDialog):
+    """The full catalogue (category > product > sheet index) with a search box that filters it.
+
+    Empty search: the whole catalogue. Typing: only the matching products (in any of the three languages), each under
+    its category, with every category expanded and the first result selected. Details, documents and the load button
+    are on the right.
+    """
+
     def __init__(self, iface, catalog, parent=None):
         super().__init__(parent)
         self.iface, self.catalog = iface, catalog
-        self.setWindowTitle(tr("cat_title"))
-        self.resize(900, 620)
+        self.setWindowTitle(tr("cs_title"))
+        self.resize(940, 640)
+        self.setMinimumSize(700, 460)
+
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText(tr("cs_placeholder"))
+        self.edit.setClearButtonEnabled(True)
+        self.count = QLabel()
+        self.count.setStyleSheet("color: #666;")
+        top = QHBoxLayout()
+        top.addWidget(self.edit, 1)
+        top.addWidget(self.count)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels([tr("cat_header")])
+        self.tree.setHeaderHidden(True)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setIndentation(18)
         self.detail = QTextBrowser()
         self.detail.setOpenExternalLinks(True)
-        self.detail.setHtml("<p>%s</p>" % tr("cat_select"))
         self.load_btn = QPushButton(tr("load"))
         self.load_btn.setEnabled(False)
+        self.load_btn.setDefault(True)
         close_btn = QPushButton(tr("close"))
 
         split = QSplitter()
@@ -145,31 +176,45 @@ class CatalogDialog(QDialog):
         split.addWidget(self.detail)
         split.setStretchFactor(0, 2)
         split.setStretchFactor(1, 3)
+        split.setChildrenCollapsible(False)
         legend = QLabel("<small>%s</small>" % tr("cat_legend"))
         legend.setWordWrap(True)
+        legend.setStyleSheet("color: #666;")
         buttons = QHBoxLayout()
-        buttons.addStretch(1)
+        buttons.addWidget(legend, 1)
         buttons.addWidget(self.load_btn)
         buttons.addWidget(close_btn)
         lay = QVBoxLayout(self)
-        lay.addWidget(split)
-        lay.addWidget(legend)
+        lay.setSpacing(8)
+        lay.addLayout(top)
+        lay.addWidget(split, 1)
         lay.addLayout(buttons)
 
-        self._fill()
+        self._total = sum(1 for _ in catalog.all_products())
+        self._populate("")
+        self.edit.textChanged.connect(self._populate)
         self.tree.currentItemChanged.connect(self._on_select)
-        self.tree.itemDoubleClicked.connect(lambda *_: self._load())
+        self.tree.itemDoubleClicked.connect(self._on_double_click)
         self.load_btn.clicked.connect(self._load)
         close_btn.clicked.connect(self.close)
 
-    def _fill(self):
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self.edit.setFocus()
+
+    def _populate(self, text):
+        text = (text or "").strip()
+        groups = self.catalog.group_by_category(text)
+        self.tree.blockSignals(True)
         self.tree.clear()
-        for c in self.catalog.categories:
-            ci = QTreeWidgetItem([c.name])
+        first_product = None
+        shown = 0
+        for category, products in groups:
+            ci = QTreeWidgetItem(["%s  (%d)" % (category.name, len(products))])
             font = ci.font(0)
             font.setBold(True)
             ci.setFont(0, font)
-            for p in c.products:
+            for p in products:
                 label = p.name if p.verified else "%s  (%s)" % (p.name, tr(tag_key(p)))
                 pi = QTreeWidgetItem([label])
                 pi.setData(0, ROLE, p.id)
@@ -182,10 +227,28 @@ class CatalogDialog(QDialog):
                     si.setData(0, ROLE, p.sheet_cut.id)
                     si.setToolTip(0, p.sheet_cut.name)
                     pi.addChild(si)
+                if first_product is None:
+                    first_product = pi
+                shown += 1
             self.tree.addTopLevelItem(ci)
-        # Expand the first category so the user immediately sees an available product.
-        if self.tree.topLevelItemCount():
-            self.tree.topLevelItem(0).setExpanded(True)
+        self.tree.blockSignals(False)
+
+        if text:
+            self.tree.expandAll() if shown <= 60 else self.tree.expandToDepth(0)
+            self.count.setText(tr("cs_count_filtered", n=shown, total=self._total))
+        else:
+            self.tree.collapseAll()
+            if self.tree.topLevelItemCount():
+                self.tree.topLevelItem(0).setExpanded(True)     # the user immediately sees an available product
+            self.count.setText(tr("cs_count", total=self._total))
+
+        self.load_btn.setEnabled(False)
+        if first_product is not None and text:
+            self.tree.setCurrentItem(first_product)           # fires _on_select
+        elif not shown:
+            self.detail.setHtml("<p>%s</p>" % tr("se_none", query=escape(text)))
+        else:
+            self.detail.setHtml("<p>%s</p>" % tr("cat_select"))
 
     def _current_product(self):
         item = self.tree.currentItem()
@@ -195,82 +258,13 @@ class CatalogDialog(QDialog):
     def _on_select(self, *_):
         p = self._current_product()
         self.load_btn.setEnabled(bool(p and p.loadable))
-        self.detail.setHtml(describe_product(p) if p else "<p>%s</p>" % tr("se_select"))
+        self.detail.setHtml(describe_product(p) if p else "<p>%s</p>" % tr("cat_select"))
 
-    def _load(self):
-        p = self._current_product()
-        if p and p.loadable:
-            load_and_report(self.iface, p, self)
-
-
-# --------------------------------------------------------------------------
-# Search
-# --------------------------------------------------------------------------
-
-class SearchDialog(QDialog):
-    def __init__(self, iface, catalog, parent=None):
-        super().__init__(parent)
-        self.iface, self.catalog = iface, catalog
-        self.setWindowTitle(tr("se_title"))
-        self.resize(620, 520)
-        self.edit = QLineEdit()
-        self.edit.setPlaceholderText(tr("se_placeholder"))
-        self.edit.setClearButtonEnabled(True)
-        self.results = QListWidget()
-        self.detail = QTextBrowser()
-        self.load_btn = QPushButton(tr("load"))
-        self.load_btn.setEnabled(False)
-        close_btn = QPushButton(tr("close"))
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        buttons.addWidget(self.load_btn)
-        buttons.addWidget(close_btn)
-        lay = QVBoxLayout(self)
-        lay.addWidget(self.edit)
-        lay.addWidget(self.results, 2)
-        lay.addWidget(self.detail, 3)
-        lay.addLayout(buttons)
-
-        self.edit.textChanged.connect(self._search)
-        self.results.currentItemChanged.connect(self._on_select)
-        self.results.itemDoubleClicked.connect(lambda *_: self._load())
-        self.load_btn.clicked.connect(self._load)
-        close_btn.clicked.connect(self.close)
-        self._search("")
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.edit.setFocus()
-
-    def _search(self, text):
-        self.results.clear()
-        self.detail.clear()
-        self.load_btn.setEnabled(False)
-        if not text.strip():
-            self.detail.setHtml("<p>%s</p>" % tr("se_hint"))
-            return
-        found = self.catalog.search(text)
-        if not found:
-            self.detail.setHtml("<p>%s</p>" % tr("se_none", query=escape(text)))
-            return
-        for p in found:
-            suffix = "" if p.verified else "  (%s)" % tr(tag_key(p))
-            item = QListWidgetItem("%s — %s%s" % (p.name, p.category.name, suffix))
-            item.setData(ROLE, p.id)
-            if not p.verified:
-                item.setForeground(_GREY)
-            self.results.addItem(item)
-        self.results.setCurrentRow(0)
-
-    def _current_product(self):
-        item = self.results.currentItem()
-        return self.catalog.get(item.data(ROLE)) if item else None
-
-    def _on_select(self, *_):
-        p = self._current_product()
-        self.load_btn.setEnabled(bool(p and p.loadable))
-        if p:
-            self.detail.setHtml(describe_product(p))
+    def _on_double_click(self, item, _column):
+        if item.data(0, ROLE):
+            self._load()
+        else:
+            item.setExpanded(not item.isExpanded())
 
     def _load(self):
         p = self._current_product()
@@ -294,6 +288,9 @@ class InfoDialog(QDialog):
         close_btn.clicked.connect(self.close)
         lay = QVBoxLayout(self)
         lay.addWidget(view)
+        row2 = QHBoxLayout()
+        self.extra_row2 = row2          # second row of extra widgets (help dialog)
+        lay.addLayout(row2)
         row = QHBoxLayout()
         row.addStretch(1)
         self.extra_row = row
@@ -301,11 +298,22 @@ class InfoDialog(QDialog):
         lay.addLayout(row)
 
 
-def help_html(catalog):
-    prods = list(catalog.all_products())
-    items = list(catalog.all_items())
-    n_ok = sum(1 for p in items if p.loadable)
-    return tr("help_html", n_total=len(prods), n_sheets=len(items) - len(prods), n_ok=n_ok, n_pend=len(items) - n_ok)
+def version_block():
+    """Large version heading for the top of the Help window (plugin version and catalogue revision/date)."""
+    info = version_info.read()
+    if not info["plugin_version"]:
+        return ""
+    html = ('<p align="center"><span style="font-size:30px; font-weight:bold">Open AMB</span><br>'
+            '<span style="font-size:22px">%s</span>' % escape(tr("help_version", version=info["plugin_version"])))
+    if info["catalogue_revision"]:
+        date = version_info.short_date(info["catalogue_updated"])
+        html += '<br><span style="font-size:15px">%s</span>' % escape(
+            tr("help_catalogue", revision=info["catalogue_revision"], date=date))
+    return html + "</p><hr>"
+
+
+def help_html():
+    return version_block() + tr("help_html", geoportal_url=links.GEOPORTAL_URL, help_url=links.HELP_URL)
 
 
 # --------------------------------------------------------------------------
@@ -317,7 +325,8 @@ class DiagnosticsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("dg_title"))
         self.resize(760, 560)
-        self.url = url or "https://ide.amb.cat/geoserveis/rest/services/topografia_1000_25831/MapServer/WMTS/1.0.0/WMTSCapabilities.xml"
+        self.url = url or ("https://ide.amb.cat/geoserveis/rest/services/topografia_1000_25831/"
+                           "MapServer/WMTS/1.0.0/WMTSCapabilities.xml")
         self.out = QPlainTextEdit()
         self.out.setReadOnly(True)
         self.out.setPlainText(tr("dg_press", host=services.host_of(self.url)))
@@ -370,7 +379,11 @@ class DiagnosticsDialog(QDialog):
 
         L += ["", tr("dg_t2")]
         py = services.python_tls_check(host)
-        L.append("  %s: %s" % (tr("dg_result"), "OK (%s)" % py.get("version") if py["ok"] else "ERROR %s (code %s)" % (py["error"], py["verify_code"])))
+        if py["ok"]:
+            result = "OK (%s)" % py.get("version")
+        else:
+            result = "ERROR %s (code %s)" % (py["error"], py["verify_code"])
+        L.append("  %s: %s" % (tr("dg_result"), result))
 
         chain = None  # reading the presented chain needs an unverified handshake: only in tools/diagnose_tls.py
         L += ["", tr("dg_interp")]

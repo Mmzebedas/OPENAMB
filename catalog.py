@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Product catalog of Open AMB.
 
-This module does NOT depend on QGIS: it only reads ``data/catalog.json``, validates
+This module does NOT depend on QGIS: it only reads ``data/catalog.txt``, validates
 it and offers name search. That makes it testable outside QGIS (see ``tests/``).
 
 To extend the catalog no code change is needed: edit the JSON file.
@@ -19,14 +19,18 @@ import os
 import re
 import unicodedata
 
-from . import i18n
+from . import descriptions, i18n, links
 
 VERIFIED = "verified"
 CANDIDATE = "candidate"
 PENDING = "pending"
 VALID_STATUSES = (VERIFIED, CANDIDATE, PENDING)
 
-_DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "data", "catalog.json")
+MAX_CATALOG_BYTES = 5 * 1024 * 1024
+# The catalogue is the JSON text file written by the FME process. The file name is fixed: the new file is copied over
+# the old one (same name) before each release.
+CATALOG_FILE = "FME prueva local.txt"
+DEFAULT_PATH = os.path.join(os.path.dirname(__file__), "data", CATALOG_FILE)
 
 
 class CatalogError(Exception):
@@ -48,18 +52,28 @@ class Product(object):
         self.listed = data.get("listed")             # service as listed by the Geoportal file (never loaded)
         self.note_key = data.get("note_key")
         self.attribution = data.get("attribution", "")
+        self.descriptions = descriptions.clean_descriptions(data.get("description"))   # safe HTML per language
         self.specs = data.get("specs", {})
         self.legends = data.get("legends", {})
         self.availability = data.get("availability", "")
-        self.verified_by = data.get("verified_by")    # "team" = checked by hand by the project team
+        self.verified_by = _team_only(data.get("verified_by"))    # "team" = checked by hand by the project team
         sheets = data.get("sheets")
         self.sheet_cut = SheetCut(self, sheets) if sheets else None   # sheet index, a separate menu entry
         self.category = category
+        # A product page in the Geoportal (to see and download it there). An explicit, allowed address in the
+        # catalogue wins; otherwise it is built from the category and the Geoportal product number.
+        explicit = data.get("geoportal_url", "")
+        self.geoportal_url = explicit if links.is_allowed(explicit) else links.product_url(category.id, self.id)
 
     @property
     def name(self):
         """Name in the active interface language."""
         return i18n.pick(self.names)
+
+    @property
+    def description(self):
+        """Description (safe HTML) in the active language, with the usual fallback; ``""`` if there is none."""
+        return i18n.pick(self.descriptions) if self.descriptions else ""
 
     @property
     def verified(self):
@@ -95,6 +109,12 @@ class Product(object):
         return url, bool(lang != "ca" and ca and url == ca)
 
 
+def _team_only(value):
+    """Only "team" means "checked by hand by the project team"; any other text (for example a database user name that
+    slipped into the data) must not be shown as that claim."""
+    return "team" if value == "team" else None
+
+
 class SheetCut(object):
     """The sheet index (tall de fulls) of a product: a separate loadable entry shown under it.
 
@@ -107,13 +127,18 @@ class SheetCut(object):
     specs = {}
     legends = {}
     availability = ""
+    description = ""
     is_sheet_cut = True
+
+    @property
+    def geoportal_url(self):
+        return self.product.geoportal_url
 
     def __init__(self, product, data):
         self.product = product
         self.id = product.id + "#sheets"
         self.sources = data["sources"]
-        self.verified_by = data.get("verified_by")
+        self.verified_by = _team_only(data.get("verified_by"))
 
     @property
     def category(self):
@@ -125,7 +150,8 @@ class SheetCut(object):
 
     @property
     def names(self):
-        return {l: i18n.STRINGS["sheet_cut"][l].format(name=self.product.names[l]) for l in i18n.LANGS}
+        return {lang: i18n.STRINGS["sheet_cut"][lang].format(name=self.product.names[lang])
+                for lang in i18n.LANGS}
 
     @property
     def name(self):
@@ -178,6 +204,17 @@ class Catalog(object):
     def search(self, query):
         return search_products(self.all_products(), query)
 
+    def group_by_category(self, query=""):
+        """[(category, [products])] for the products that match ``query`` (all of them if it is empty).
+
+        Categories without matches are left out; the order of categories and products is the catalogue's own.
+        """
+        if not (query or "").strip():
+            return [(c, list(c.products)) for c in self.categories if c.products]
+        ids = {p.id for p in self.search(query)}
+        groups = [(c, [p for p in c.products if p.id in ids]) for c in self.categories]
+        return [(c, prods) for c, prods in groups if prods]
+
 
 # --------------------------------------------------------------------------
 # Loading and validation
@@ -210,6 +247,9 @@ def validate(raw):
                 for lang, url in (p.get(kind) or {}).items():
                     if url and not url.startswith("https://"):
                         raise CatalogError("%s: %s/%s must be an https:// link (%s)" % (label, kind, lang, url))
+            desc = p.get("description")
+            if desc is not None and (not isinstance(desc, dict) or not all(isinstance(v, str) for v in desc.values())):
+                raise CatalogError("%s: 'description' must be an object with a text per language" % label)
             if p.get("availability") and not p["availability"].startswith("https://"):
                 raise CatalogError("%s: availability must be an https:// link" % label)
             if p.get("sheets") is not None:
@@ -230,7 +270,7 @@ def validate(raw):
 def _validate_names(value, where):
     if isinstance(value, str):
         return
-    missing = [l for l in i18n.LANGS if not (value.get(l) or "").strip()]
+    missing = [lang for lang in i18n.LANGS if not (value.get(lang) or "").strip()]
     if missing:
         raise CatalogError("%s: missing name in %s" % (where, ", ".join(missing)))
 
@@ -254,15 +294,26 @@ def _validate_source(pname, s):
             raise CatalogError("%s: the URL must be https:// (%s)" % (pname, s[k]))
 
 
-def load_catalog(path=None):
-    path = path or _DEFAULT_PATH
+def catalog_from_bytes(data):
+    """Parse and validate catalog JSON given as bytes (a local file or a download)."""
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, ValueError) as exc:
-        raise CatalogError("Could not read the catalog (%s): %s" % (path, exc))
+        raw = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise CatalogError("The catalog is not valid JSON: %s" % exc)
     validate(raw)
     return Catalog([Category(c) for c in raw["categories"]])
+
+
+def load_catalog(path=None):
+    path = path or DEFAULT_PATH
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_CATALOG_BYTES + 1)
+    except OSError as exc:
+        raise CatalogError("Could not read the catalog (%s): %s" % (path, exc))
+    if len(data) > MAX_CATALOG_BYTES:
+        raise CatalogError("The catalog is too large (limit %d bytes)" % MAX_CATALOG_BYTES)
+    return catalog_from_bytes(data)
 
 
 # --------------------------------------------------------------------------
@@ -298,7 +349,8 @@ def search_products(products, query):
     results = []
     for p in products:
         # Match in all three languages, whatever the interface language is.
-        pts = [t for n in p.names.values() for t in tokens(n)] + [t for n in p.category.names.values() for t in tokens(n)]
+        pts = [t for n in p.names.values() for t in tokens(n)]
+        pts += [t for n in p.category.names.values() for t in tokens(n)]
         if all(any(_token_matches(q, t) for t in pts) for q in qts):
             results.append(p)
     return results

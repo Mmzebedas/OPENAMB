@@ -71,7 +71,8 @@ def probe_source(src):
     """Check the service answers before creating the layer. Returns (ProbeResult, [log lines])."""
     notes = []
     caps = fetch(services.capabilities_request_url(src))
-    notes.append("GetCapabilities %s -> %s" % (caps.url, "OK" if caps.ok else "ERROR (%s) %s" % (caps.kind, caps.message)))
+    verdict = "OK" if caps.ok else "ERROR (%s) %s" % (caps.kind, caps.message)
+    notes.append("GetCapabilities %s -> %s" % (caps.url, verdict))
     if not caps.ok:
         return caps, notes
     if src["type"] == "arcgis":
@@ -164,15 +165,22 @@ def load_product(iface, product):
                 pass
             out.kind = services.UNKNOWN
             out.user_message = tr("ld_invalid_layer")
-            out.technical.append("Invalid QgsRasterLayer (%s). URI: %s. %s" % (source_label(src), services.build_uri(src), detail))
+            out.technical.append("Invalid QgsRasterLayer (%s). URI: %s. %s" % (
+                source_label(src), services.build_uri(src), detail))
             continue
 
         try:
             layer.setAttribution(attribution_for(product, src))
         except Exception:  # noqa: BLE001
             pass
+        # Keep the user's current view when switching products. Only an EMPTY map is framed (on the AMB area,
+        # or on the layer extent), otherwise the zoom the user already chose is left alone.
+        canvas_was_empty = not _canvas_has_layers(iface)
         _add_to_project(layer)
-        _zoom(iface, layer, src)
+        if canvas_was_empty:
+            _zoom(iface, layer, src)
+        else:
+            iface.mapCanvas().refresh()
         out.success, out.layer, out.source, out.kind = True, layer, src, None
         out.user_message = tr("ld_loaded", name=product.name, source=source_label(src))
         if src.get("note_key"):
@@ -185,6 +193,13 @@ def load_product(iface, product):
     for line in out.technical:
         log(line, msg_info() if out.success else msg_warning())
     return out
+
+
+def _canvas_has_layers(iface):
+    try:
+        return len(iface.mapCanvas().layers()) > 0
+    except Exception:  # noqa: BLE001 - if unsure, do NOT move the user's view
+        return True
 
 
 def _add_to_project(layer):
@@ -202,7 +217,8 @@ def _zoom(iface, layer, src):
         # Unknown coverage (coast, historic flights...): zoom to the layer, not to a fixed point.
         extent = layer.extent()
         if extent is not None and not extent.isEmpty():
-            canvas.setExtent(QgsCoordinateTransform(layer.crs(), dest, QgsProject.instance()).transformBoundingBox(extent))
+            transform = QgsCoordinateTransform(layer.crs(), dest, QgsProject.instance())
+            canvas.setExtent(transform.transformBoundingBox(extent))
             canvas.refresh()
             return
     transform = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), dest, QgsProject.instance())
